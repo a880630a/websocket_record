@@ -1,10 +1,12 @@
-export enum WebSocketEvent {
-  CONNECT = 'connect',
-  DISCONNECT = 'disconnect',
-  ERROR = 'error',
-  MESSAGE = 'message',
-  STATUS_CHANGE = 'status_change'
-}
+export const WebSocketEvent = {
+  CONNECT: 'connect',
+  DISCONNECT: 'disconnect',
+  ERROR: 'error',
+  MESSAGE: 'message',
+  STATUS_CHANGE: 'status_change'
+} as const;
+
+export type WebSocketEvent = typeof WebSocketEvent[keyof typeof WebSocketEvent];
 
 export interface WebSocketMessage {
   type: string;
@@ -30,12 +32,10 @@ export class WebSocketService {
   private maxReconnectAttempts: number = 5;
   private reconnectInterval: number = 5000;
   private heartbeatInterval: number = 30000;
-  private heartbeatTimer: NodeJS.Timeout | null = null;
+  private heartbeatTimer: number | null = null;
   private isIntentionalDisconnect: boolean = false;
-  private config: WebSocketConfig;
 
   constructor(config: WebSocketConfig = {}) {
-    this.config = config;
     this.maxReconnectAttempts = config.maxReconnectAttempts || 5;
     this.reconnectInterval = config.reconnectInterval || 5000;
     this.heartbeatInterval = config.heartbeatInterval || 30000;
@@ -150,14 +150,19 @@ export class WebSocketService {
     }
   }
 
-  sendBinary(data: Blob | ArrayBuffer): boolean {
+  sendBinary(data: Blob | ArrayBuffer | Int16Array): boolean {
     if (!this.isActive()) {
       console.warn('WebSocket 未連線，無法發送二進制數據');
       return false;
     }
 
     try {
-      this.ws!.send(data);
+      // 如果是 Int16Array，轉換為 ArrayBuffer
+      if (data instanceof Int16Array) {
+        this.ws!.send(data.buffer);
+      } else {
+        this.ws!.send(data);
+      }
       return true;
     } catch (error) {
       console.error('發送二進制數據失敗:', error);

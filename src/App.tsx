@@ -261,7 +261,7 @@ function App() {
 
   // 音頻事件處理
   useEffect(() => {
-    const handleDataAvailable = (data: Blob) => {
+    const handleDataAvailable = (data: Blob | Int16Array) => {
       // 透過 WebSocket 發送音頻數據
       if (webSocketService.isActive()) {
         webSocketService.sendBinary(data);
@@ -364,6 +364,7 @@ function App() {
 
       // 發送開始錄音訊息
       const success = webSocketService.startRecording(sessionId);
+      console.log('success',success);
       if (!success) {
         setStatus('發送開始錄音訊息失敗');
         return;
@@ -382,6 +383,7 @@ function App() {
       setStatus(`開始錄音失敗: ${error}`);
     }
   }, [isConnected, webSocketService, audioService]);
+
 
   const stopRecording = useCallback(() => {
     try {

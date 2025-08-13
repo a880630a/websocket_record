@@ -1,10 +1,12 @@
-export enum AudioEvent {
-  RECORDING_STARTED = 'recording_started',
-  RECORDING_STOPPED = 'recording_stopped',
-  DATA_AVAILABLE = 'data_available',
-  ERROR = 'error',
-  STATUS_CHANGE = 'status_change'
-}
+export const AudioEvent = {
+  RECORDING_STARTED: 'recording_started',
+  RECORDING_STOPPED: 'recording_stopped',
+  DATA_AVAILABLE: 'data_available',
+  ERROR: 'error',
+  STATUS_CHANGE: 'status_change'
+} as const;
+
+export type AudioEvent = typeof AudioEvent[keyof typeof AudioEvent];
 
 export interface AudioConfig {
   sampleRate?: number;
@@ -36,8 +38,11 @@ export class AudioService {
     isRecording: false
   };
   private startTime: number = 0;
-  private statsInterval: NodeJS.Timeout | null = null;
+  private statsInterval: number | null = null;
   private config: AudioConfig;
+  private audioContext: AudioContext | null = null;
+  private workletNode: AudioWorkletNode | null = null;
+  private source: MediaStreamAudioSourceNode | null = null;
 
   constructor(config: AudioConfig = {}) {
     this.config = {
@@ -64,7 +69,8 @@ export class AudioService {
     }
   }
 
-  async startRecording(onDataCallback?: (data: Blob) => void): Promise<boolean> {
+  async startRecording(onDataCallback?: (data: Blob | Int16Array) => void): Promise<boolean> {
+    console.log('startRecording==========');
     try {
       // 檢查是否已在錄音
       if (this.isRecording()) {
@@ -83,87 +89,111 @@ export class AudioService {
         }
       });
 
-      // 檢查瀏覽器支持的 MIME 類型
-      let mimeType = this.config.mimeType;
-      if (!MediaRecorder.isTypeSupported(mimeType!)) {
-        // 嘗試其他格式
-        const supportedTypes = [
-          'audio/webm;codecs=opus',
-          'audio/webm',
-          'audio/mp4',
-          'audio/mpeg'
-        ];
-        
-        mimeType = supportedTypes.find(type => MediaRecorder.isTypeSupported(type));
-        if (!mimeType) {
-          throw new Error('瀏覽器不支持音頻錄製');
-        }
-      }
-
-      // 創建 MediaRecorder
-      this.mediaRecorder = new MediaRecorder(this.stream, {
-        mimeType: mimeType
+      // 創建 AudioContext 處理原始音頻數據
+      this.audioContext = new AudioContext({
+        sampleRate: this.config.sampleRate
       });
 
-      // 重置統計資料
-      this.resetStats();
-      this.startTime = Date.now();
+      // 等待 AudioContext 啟動
+      if (this.audioContext.state === 'suspended') {
+        await this.audioContext.resume();
+      }
 
-      // 設置事件監聽器
-      this.mediaRecorder.ondataavailable = (event) => {
-        if (event.data.size > 0) {
-          this.updateStats(event.data.size);
-          this.emit(AudioEvent.DATA_AVAILABLE, event.data);
-          
-          // 如果有回調函數，執行它
-          if (onDataCallback) {
-            onDataCallback(event.data);
-          }
+      // 創建音頻源
+      this.source = this.audioContext.createMediaStreamSource(this.stream);
+
+      // 創建 ScriptProcessorNode 來處理音頻數據
+      const bufferSize = 4096;
+      const processor = this.audioContext.createScriptProcessor(bufferSize, 1, 1);
+      
+      processor.onaudioprocess = (event) => {
+        const inputBuffer = event.inputBuffer;
+        const inputData = inputBuffer.getChannelData(0);
+        
+        // 將 Float32Array 轉換為 Int16Array (PCM 16-bit)
+        const pcmData = this.convertFloat32ToInt16(inputData);
+        
+        // 更新統計資料
+        this.updateStats(pcmData.byteLength);
+        
+        // 發送 PCM 數據
+        this.emit(AudioEvent.DATA_AVAILABLE, pcmData);
+        
+        // 如果有回調函數，執行它
+        if (onDataCallback) {
+          onDataCallback(pcmData);
         }
       };
 
-      this.mediaRecorder.onstart = () => {
-        this.stats.isRecording = true;
-        this.emit(AudioEvent.RECORDING_STARTED);
-        this.emit(AudioEvent.STATUS_CHANGE, 'recording');
-        this.startStatsUpdater();
-      };
+      // 連接音頻節點
+      this.source.connect(processor);
+      processor.connect(this.audioContext.destination);
 
-      this.mediaRecorder.onstop = () => {
-        this.stats.isRecording = false;
-        this.emit(AudioEvent.RECORDING_STOPPED, this.stats);
-        this.emit(AudioEvent.STATUS_CHANGE, 'stopped');
-        this.stopStatsUpdater();
-      };
+      // 設置錄音狀態
+      this.resetStats();
+      this.startTime = Date.now();
+      this.stats.isRecording = true;
+      
+      this.emit(AudioEvent.RECORDING_STARTED);
+      this.emit(AudioEvent.STATUS_CHANGE, 'recording');
+      this.startStatsUpdater();
 
-      this.mediaRecorder.onerror = (event) => {
-        this.emit(AudioEvent.ERROR, `錄音錯誤: ${event}`);
-        this.emit(AudioEvent.STATUS_CHANGE, 'error');
-      };
-
-      // 開始錄音
-      this.mediaRecorder.start(this.config.timeslice);
       return true;
 
     } catch (error) {
+      console.log('startRecording==========error');
       console.error('開始錄音失敗:', error);
       this.emit(AudioEvent.ERROR, `開始錄音失敗: ${error}`);
       return false;
     }
   }
 
+  // 將 Float32Array 轉換為 Int16Array (PCM 16-bit)
+  private convertFloat32ToInt16(float32Array: Float32Array): Int16Array {
+    const int16Array = new Int16Array(float32Array.length);
+    for (let i = 0; i < float32Array.length; i++) {
+      // 將浮點數 (-1.0 到 1.0) 轉換為 16-bit 整數 (-32768 到 32767)
+      const sample = Math.max(-1, Math.min(1, float32Array[i]));
+      int16Array[i] = sample < 0 ? sample * 0x8000 : sample * 0x7FFF;
+    }
+    return int16Array;
+  }
+
   stopRecording(): boolean {
     try {
-      if (this.mediaRecorder && this.isRecording()) {
+      // 停止 AudioContext 相關資源
+      if (this.source) {
+        this.source.disconnect();
+        this.source = null;
+      }
+
+      if (this.workletNode) {
+        this.workletNode.disconnect();
+        this.workletNode = null;
+      }
+
+      if (this.audioContext) {
+        this.audioContext.close();
+        this.audioContext = null;
+      }
+
+      // 停止 MediaRecorder (如果有的話)
+      if (this.mediaRecorder && this.mediaRecorder.state === 'recording') {
         this.mediaRecorder.stop();
       }
 
+      // 停止媒體流
       if (this.stream) {
         this.stream.getTracks().forEach(track => track.stop());
         this.stream = null;
       }
 
+      // 更新狀態
+      this.stats.isRecording = false;
+      this.emit(AudioEvent.RECORDING_STOPPED, this.stats);
+      this.emit(AudioEvent.STATUS_CHANGE, 'stopped');
       this.stopStatsUpdater();
+      
       return true;
     } catch (error) {
       console.error('停止錄音失敗:', error);
@@ -203,9 +233,7 @@ export class AudioService {
   }
 
   isRecording(): boolean {
-    return this.mediaRecorder !== null && 
-           this.mediaRecorder.state === 'recording' && 
-           this.stats.isRecording;
+    return this.stats.isRecording;
   }
 
   isPaused(): boolean {
